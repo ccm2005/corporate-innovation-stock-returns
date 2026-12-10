@@ -1,4 +1,4 @@
-# corporate-innovation-stock-returns
+# Corporate-innovation-stock-returns
 
 **Course:** ACCT 3112 (Group 60)
 
