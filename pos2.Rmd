@@ -1,0 +1,384 @@
+---
+title: "Corporate Innovation and Stock Returns"
+author: "ACCT 3112 Group 60: FU, Chi Ki (3036068785), Chan Chun Man Jonathan (3036239853)"
+affiliation: "Patents, Innovative Efficiency, and Market-Adjusted Performance"
+output:
+  postr::flex_dashboard_poster:
+    render_print: false
+    vertical_layout: scroll
+    flex_dashboard_poster_args:
+      aspect_ratio: 1.414
+      poster_width: 24
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = FALSE,
+  message = FALSE,
+  warning = FALSE,
+  fig.width = 9,
+  fig.height = 4.5,
+  out.width = "100%",
+  dpi = 300
+)
+
+if (dir.exists("niki_report 2.Rlib")) {
+  .libPaths(c("niki_report 2.Rlib", .libPaths()))
+}
+
+suppressPackageStartupMessages({
+  library(dplyr)
+  library(tidyr)
+  library(ggplot2)
+  library(broom)
+  library(scales)
+  library(knitr)
+})
+
+idea_dir <- "."
+project_dir <- file.path(idea_dir, "innovation_project_data")
+clean_dir <- file.path(project_dir, "clean")
+metadata_dir <- file.path(project_dir, "metadata")
+
+source(file.path(idea_dir, "03_analysis_helpers.R"))
+
+firm_year <- readRDS(file.path(clean_dir, "firm_year_panel.rds"))
+monthly   <- readRDS(file.path(clean_dir, "analysis_panel.rds"))
+
+measure_labels <- c(
+  patents_per_emp = "Patents / employees",
+  patents_per_rd = "Patents / R&D (innovative efficiency)",
+  patents_per_at = "Patents / assets",
+  cites_per_patent_norm = "Citations per patent (year-normalized)",
+  log_patents = "log(1 + patent count)"
+)
+
+annual <- monthly %>%
+  group_by(gvkey, fyear, form_year, industry_group) %>%
+  summarise(
+    ret_w = mean(ret_w, na.rm = TRUE),
+    excess_ret_w = mean(excess_ret_w, na.rm = TRUE),
+    log_mktcap = mean(log_mktcap, na.rm = TRUE),
+    bm = mean(bm, na.rm = TRUE),
+    patents_per_emp = first(patents_per_emp),
+    patents_per_rd = first(patents_per_rd),
+    patents_per_at = first(patents_per_at),
+    log_patents = first(log_patents),
+    cites_per_patent_norm = first(cites_per_patent_norm),
+    n_months = n(),
+    .groups = "drop"
+  ) %>%
+  filter(n_months >= 6)
+```
+
+<style>
+.chart-title,
+.section > h3,
+.navbar-brand {
+  font-weight: 700 !important;
+}
+</style>
+
+### Research Question, Hypotheses & Data {data-width=320}
+
+#### Research Question & Null Hypotheses
+
+- **Research Question:** Do firms with higher patent output or patent intensity earn higher future stock returns—both raw and market-adjusted (`ret - vwretd`)?
+- **H1 (Quantity & Intensity):** Patent counts and intensity ratios (scaled by per employee, asset, or R&D dollar) do not predict future stock returns.
+- **H2 (Citation):** Repeating the same tests using citation-based measures—how often a firm’s patents are cited by future subsequent patents—instead of patent counts- do not predict future stock returns.
+- **Robustness (Industry):** Innovation–return patterns do not differ materially across Pharma, Semiconductors, and Other.
+
+#### Data, Sample & Look-Ahead Design
+
+- **Sources:** WRDS US Patents (2011–2019), Compustat `funda` (2011–2019), CRSP monthly stock & `msenames` (2011–2020), CRSP `vwretd` (2011–2020).
+- **Sample & Cleaning:**  The initial Compustat sample contains 103,230 firm-year observations for 2011–2019, of which 48,150 have a unique eligible Compustat–CRSP link. Merging patent information retains these 48,150 firm-years. Separately, the CRSP monthly sample decreases from 872,684 to 432,618 observations after restricting it to common shares with valid returns and market capitalization. Among the linked firm-years, 41,410 have positive employee counts, 17,956 have positive R&D expenditure, and 43,515 have positive total assets, making them eligible for the corresponding patent-intensity measures.
+
+- **Formation Rule:** Fiscal year $t$ innovation & fundamentals map to **July $(t+1)$ – June $(t+2)$** returns.
+We study *future* returns so that the market has had time to observe granted patents. Since there are no major events happening in 2011-2019, we chose the time window period to be one year.
+To avoid incomplete data due to holidays, we chose the June–July formation calendar, which is the standard academic portfolio year. Forming portfolios in the middle of the calendar year, rather than on 1 January or 31 December, also reduces the chance that incomplete year-end filings or seasonal reporting noise drive the sort. 
+
+```{r corr-plot, fig.cap="Correlations among innovation input/output measures (firm–years with complete data).", echo=FALSE}
+corr_dat <- firm_year %>%
+  select(rd_per_at, patents_per_at, patents_per_emp, patents_per_rd, cites_per_patent) %>%
+  filter(if_all(everything(), ~!is.na(.)))
+
+
+corr_mat <- cor(corr_dat)
+corr_long <- as.data.frame(as.table(corr_mat))
+names(corr_long) <- c("x", "y", "corr")
+
+ggplot(corr_long, aes(x, y, fill = corr)) +
+  geom_tile(color = "white") +
+  geom_text(aes(label = sprintf("%.2f", corr)), size = 3) +
+  scale_fill_gradient2(low = "darkred", mid = "white", high = "#2166AC", midpoint = 0) +
+  labs(
+  title = "Innovation Measure Correlations",
+  x = NULL,
+  y = NULL,
+  fill = "Corr"
+) +
+theme_minimal(base_size = 12) +
+theme(
+  plot.title = element_text(hjust = 0.5),
+  axis.text.x = element_text(angle = 30, hjust = 1)
+)
+```
+
+### H1: Quantity, Intensity & Regressions {data-width=360}
+
+#### H1 Portfolio Spreads (102 Months)
+
+```{r portfolio-table}
+measures <- c("patents_per_emp", "patents_per_rd", "patents_per_at", "log_patents")
+
+sort_tbl <- lapply(measures, function(m) {
+  hl <- hl_series(portfolio_monthly(monthly, m, return_col = "ret_w"))
+  bind_cols(tibble(Measure = measure_labels[m]), summarise_hl(hl))
+}) %>%
+  bind_rows() %>%
+  mutate(
+    `Mean H-L` = percent(mean_hl, accuracy = 0.01),
+    `t-stat`   = round(t_stat, 2),
+    `p-value`  = round(p_value, 4)
+  ) %>%
+  select(Measure, `Mean H-L`, `t-stat`, `p-value`)
+
+kable(sort_tbl, align = c("l", "r", "r", "r"))
+```
+
+- High-innovation tercile earns 2.01% monthly raw return vs. 1.47% (Low) and 1.46% (Mid) on `patents_per_emp` (0.85% vs. 0.31% market-adjusted).
+- `vwretd` cancels in `H - L`, so raw and market-adjusted H–L spreads are identical (`+0.54%/mo` for `patents_per_emp`, `+0.66%/mo` for `patents_per_at`, `+0.34%/mo` for `log_patents`; `patents_per_rd` is `+0.09%/mo`, n.s.).
+
+
+#### Regression Coefficients (95% CI) & Nested Quantity vs. Efficiency
+
+```{r coef-plot}
+reg_emp_raw <- lm(ret_w ~ patents_per_emp + log_mktcap + bm + factor(industry_group) + factor(fyear), data = annual)
+reg_emp_ex  <- lm(excess_ret_w ~ patents_per_emp + log_mktcap + bm + factor(industry_group) + factor(fyear), data = annual)
+reg_rd_raw  <- lm(ret_w ~ patents_per_rd + log_mktcap + bm + factor(industry_group) + factor(fyear), data = annual)
+reg_rd_ex   <- lm(excess_ret_w ~ patents_per_rd + log_mktcap + bm + factor(industry_group) + factor(fyear), data = annual)
+reg_at_raw  <- lm(ret_w ~ patents_per_at + log_mktcap + bm + factor(industry_group) + factor(fyear), data = annual)
+reg_at_ex   <- lm(excess_ret_w ~ patents_per_at + log_mktcap + bm + factor(industry_group) + factor(fyear), data = annual)
+reg_log_raw <- lm(ret_w ~ log_patents + log_mktcap + bm + factor(industry_group) + factor(fyear), data = annual)
+reg_log_ex  <- lm(excess_ret_w ~ log_patents + log_mktcap + bm + factor(industry_group) + factor(fyear), data = annual)
+
+reg_focus <- bind_rows(
+  tidy_reg(reg_emp_raw, "Raw: patents/emp"),
+  tidy_reg(reg_emp_ex,  "Excess: patents/emp"),
+  tidy_reg(reg_rd_raw,  "Raw: patents/R&D"),
+  tidy_reg(reg_rd_ex,   "Excess: patents/R&D"),
+  tidy_reg(reg_at_raw,  "Raw: patents/assets"),
+  tidy_reg(reg_at_ex,   "Excess: patents/assets"),
+  tidy_reg(reg_log_raw, "Raw: log(1+patents)"),
+  tidy_reg(reg_log_ex,  "Excess: log(1+patents)")
+) %>%
+  filter(term %in% c("patents_per_emp", "patents_per_rd", "patents_per_at", "log_patents"))
+
+ggplot(reg_focus, aes(term, estimate, color = model)) +
+  geom_point(position = position_dodge(width = 0.55), size = 2.4) +
+  geom_errorbar(
+    aes(ymin = conf.low, ymax = conf.high),
+    position = position_dodge(width = 0.55),
+    width = 0.15
+  ) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "grey50") +
+  coord_flip() +
+  labs(x = NULL, y = "Estimate (95% CI)", color = NULL) +
+  theme_minimal(base_size = 13)
+```
+
+- Controlling for size, book-to-market, industry, and year, `patents_per_at` (`+0.0222` raw / `+0.0224` excess, $p < 0.01$) and `patents_per_emp` ($p < 0.05$) are positive, whereas standalone `log_patents` is negative (`-0.0006`, $p < 0.01$).
+- In nested raw models (`N = 13,317`), `log_patents` is `-0.00312` ($p < 0.01$) and `patents_per_rd` is `+0.00404` ($p < 0.01$), raising $R^2$ from `17.79%` to `18.35%` (drop-one checks show sensitivity to size and model specification).
+
+
+#### Cumulative High–Low Spread (Patents / Employee)
+
+```{r hl-cum-plot}
+pm_raw <- portfolio_monthly(monthly, "patents_per_emp", "ret_w")
+pm_ex  <- portfolio_monthly(monthly, "patents_per_emp", "excess_ret_w")
+
+hl_plot <- bind_rows(
+  hl_series(pm_raw) %>% mutate(series = "Raw H-L"),
+  hl_series(pm_ex)  %>% mutate(series = "Market-adjusted H-L")
+) %>%
+  arrange(series, date) %>%
+  group_by(series) %>%
+  mutate(cum = cumprod(1 + hl) - 1) %>%
+  ungroup()
+
+ggplot(hl_plot, aes(date, cum, color = series)) +
+  geom_line(linewidth = 0.9) +
+  scale_y_continuous(labels = percent_format()) +
+  scale_color_manual(values = c("Raw H-L" = "#D62728", "Market-adjusted H-L" = "#1F77B4")) +
+  labs(x = NULL, y = "Cumulative return", color = NULL) +
+  theme_minimal(base_size = 14) +
+  theme(legend.position = "top")
+```
+
+
+#### Average Monthly Tercile Returns by Patents / Employee: Raw vs. Market-Adjusted
+
+```{r tercile-bars}
+tercile_means <- lapply(c("ret_w", "excess_ret_w"), function(rc) {
+  portfolio_monthly(monthly, "patents_per_emp", rc) %>%
+    group_by(tercile_lab) %>%
+    summarise(mean_ret = mean(vw_ret, na.rm = TRUE), .groups = "drop") %>%
+    mutate(return_type = rc)
+}) %>% bind_rows() %>%
+  mutate(return_lab = ifelse(return_type == "ret_w", "Raw", "Market-adjusted"))
+
+ggplot(tercile_means, aes(tercile_lab, mean_ret, fill = return_lab)) +
+  geom_col(position = "dodge") +
+  scale_y_continuous(labels = percent_format(accuracy = 0.01)) +
+  scale_fill_manual(values = c("Raw" = "#D62728", "Market-adjusted" = "#1F77B4")) +
+  labs(x = "Tercile", y = "Mean monthly return", fill = NULL) +
+  theme_minimal(base_size = 14) +
+  theme(legend.position = "top")
+```
+
+
+
+
+### H2 Citations, Additional Tests, Industry Heterogeneity & Conclusions {data-width=320}
+
+#### H2 Citations: 
+- Year-normalized citations per patent produce a positive H–L spread (`+0.38%/mo`, $p = 0.0201$), but an insignificant standalone regression coefficient.
+- **Additional Tests (Dummy & Binomial, $H_0: p = 0.50$):** High-tercile `patents_per_emp` firm-years post positive excess returns `52.50%` of the time (`5,151 / 9,811`, $p < 0.001$), and `62 / 102` months (`60.78%`, $p = 0.0185$) have positive H–L spreads.
+
+#### Industry Heterogeneity: High–Low Spreads (Patents / Employee)
+
+```{r industry-plot}
+ind_results <- lapply(c("Pharma", "Semiconductors", "Other"), function(ind) {
+  sub <- monthly %>% filter(industry_group == ind)
+  lapply(c("ret_w", "excess_ret_w"), function(rc) {
+    ok_years <- sub %>%
+      filter(!is.na(patents_per_emp)) %>%
+      count(form_year) %>%
+      filter(n >= 30)
+    sub2 <- sub %>% filter(form_year %in% ok_years$form_year)
+    if (nrow(sub2) < 100) return(NULL)
+    hl <- hl_series(portfolio_monthly(sub2, "patents_per_emp", rc))
+    bind_cols(tibble(industry = ind, return_type = rc), summarise_hl(hl))
+  }) %>% bind_rows()
+}) %>%
+  bind_rows() %>%
+  mutate(return_lab = ifelse(return_type == "ret_w", "Raw", "Market-adjusted"))
+
+ggplot(ind_results, aes(industry, mean_hl, fill = return_lab)) +
+  geom_col(position = "dodge") +
+  scale_y_continuous(labels = percent_format(accuracy = 0.01)) +
+  scale_fill_manual(values = c("Market-adjusted" = "#4C78A8", "Raw" = "#F58518")) +
+  labs(x = NULL, y = "Mean monthly H-L", fill = NULL) +
+  theme_minimal(base_size = 14) +
+  theme(legend.position = "top")
+```
+
+- **Industry Heterogeneity:** Positive spread is concentrated in **Other** (`+0.47%/mo`, $t = 2.51$, $p = 0.0135$), while **Pharma** (`-0.11%/mo`, $p = 0.831$) and **Semiconductors** (`-0.25%/mo`, $p = 0.719$) are statistically indistinguishable from zero.
+
+```{r nested-models, echo=FALSE}
+dat_nest <- annual %>%
+  filter(
+    !is.na(log_patents),
+    !is.na(patents_per_rd),
+    !is.na(ret_w),
+    !is.na(excess_ret_w),
+    !is.na(log_mktcap),
+    !is.na(bm)
+  )
+
+# --- Raw returns ---
+reg_a_raw <- lm(
+  ret_w ~ log_mktcap + bm + factor(industry_group) + factor(fyear),
+  data = dat_nest
+)
+reg_raw <- update(reg_a_raw, . ~ . + log_patents)
+reg_b_raw <- update(reg_raw, . ~ . + patents_per_rd)
+
+# --- Market-adjusted returns ---
+reg_a_ex <- lm(
+  excess_ret_w ~ log_mktcap + bm + factor(industry_group) + factor(fyear),
+  data = dat_nest
+)
+reg_ex <- update(reg_a_ex, . ~ . + log_patents)
+reg_b_ex <- update(reg_ex, . ~ . + patents_per_rd)
+
+
+```
+
+```{r drop-one-raw, echo=FALSE}
+# Full model (raw returns): quantity + efficiency + controls
+reg_full_raw <- reg_b_raw
+
+reg_drop_qty_raw  <- update(reg_full_raw, . ~ . - log_patents)
+reg_drop_eff_raw  <- update(reg_full_raw, . ~ . - patents_per_rd)
+reg_drop_size_raw <- update(reg_full_raw, . ~ . - log_mktcap)
+reg_drop_bm_raw   <- update(reg_full_raw, . ~ . - bm)
+
+
+```
+
+```{r drop-one-excess, echo=FALSE}
+reg_full_ex <- reg_b_ex
+
+reg_drop_qty_ex  <- update(reg_full_ex, . ~ . - log_patents)
+reg_drop_eff_ex  <- update(reg_full_ex, . ~ . - patents_per_rd)
+reg_drop_size_ex <- update(reg_full_ex, . ~ . - log_mktcap)
+reg_drop_bm_ex   <- update(reg_full_ex, . ~ . - bm)
+
+```
+
+```{r drop-one-raw-tidy, echo=FALSE}
+drop_one_raw_tidy <- bind_rows(
+  tidy_reg(reg_full_raw,     "Full"),
+  tidy_reg(reg_drop_qty_raw, "Drop log_patents"),
+  tidy_reg(reg_drop_eff_raw, "Drop patents_per_rd"),
+  tidy_reg(reg_drop_size_raw,"Drop log_mktcap"),
+  tidy_reg(reg_drop_bm_raw,  "Drop bm")
+) %>%
+  filter(term %in% c("log_patents", "patents_per_rd", "log_mktcap", "bm"))
+
+```
+
+```{r drop-one-excess-tidy, echo=FALSE}
+drop_one_ex_tidy <- bind_rows(
+  tidy_reg(reg_full_ex,     "Full"),
+  tidy_reg(reg_drop_qty_ex, "Drop log_patents"),
+  tidy_reg(reg_drop_eff_ex, "Drop patents_per_rd"),
+  tidy_reg(reg_drop_size_ex,"Drop log_mktcap"),
+  tidy_reg(reg_drop_bm_ex,  "Drop bm")
+) %>%
+  filter(term %in% c("log_patents", "patents_per_rd", "log_mktcap", "bm"))
+
+```
+
+```{r drop-one-plot, fig.cap="Drop-one: patents_per_rd and log_patents coefficients across nested updates.", echo=FALSE}
+drop_plot <- bind_rows(
+  drop_one_raw_tidy %>% mutate(return_lab = "Raw"),
+  drop_one_ex_tidy %>% mutate(return_lab = "Market-adjusted")
+) %>%
+  filter(term %in% c("log_patents", "patents_per_rd"))
+
+ggplot(drop_plot, aes(model, estimate, color = term)) +
+  geom_point(size = 2.5) +
+  geom_errorbar(aes(ymin = conf.low, ymax = conf.high), width = 0.15) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "grey40") +
+  facet_wrap(~return_lab) +
+  coord_flip() +
+  labs(
+    title = "Drop-one update() Results",
+    x = NULL, y = "Coefficient", color = "Term"
+  ) +
+  theme_minimal(base_size = 11)+
+  theme(plot.title = element_text(hjust = 0.5))
+```
+
+#### Conclusions & Limitations
+
+
+- Innovation intensity—not simply patent volume—shows selective evidence of return predictability. High-patents-per-1,000-employees firms outperformed low-intensity firms by approximately 0.54 percentage points per month.
+
+- Regressions show positive associations for patents relative to employees and assets, but a negative association for log patent count after controls. The positive patents-per-R&D association becomes stronger when patent quantity is included.
+
+- Evidence is sensitive to measurement, model specification and industry: the patents-per-employee spread is significant in “Other” industries, but not in pharmaceuticals or semiconductors.
+
+- **Limitations:** Patent grants end in 2019 (truncated forward citations), `xrd`/`emp` missingness shrinks ratio samples, and market adjustment uses `vwretd` rather than a multi-factor model.
